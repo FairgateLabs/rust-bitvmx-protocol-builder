@@ -76,7 +76,7 @@ Totals: Critical 0, High 0, Medium 4, Low 10, Info 6.
 
 The same root cause makes `sign()` a blind signing oracle for anyone who can write the stored record (SEC-06).
 
-**Reachability.** The client calls `compute_minimum_output_values()` before `build()` (`gc_drp.rs:438-439`, `dispute/mod.rs:959-960`, `union/dispute_core.rs:527-530`). It signs much later, after reloading from storage (`protocol_handler.rs:197`, called from `src/program/program.rs:446`). No current client path mutates between the two calls, so this is not reachable today: the intended order is right but not enforced.
+**Reachability.** The client calls `compute_minimum_output_values()` before `build()` (`gc_drp.rs:438-439`, `dispute/mod.rs:959-960`, `union/dispute_core.rs:530-533`). It signs much later, after reloading from storage (`protocol_handler.rs:197`, called from `src/program/program.rs:446`). No current client path mutates between the two calls, so this is not reachable today: the intended order is right but not enforced.
 
 **Attack scenario.** An integrator calls `compute_minimum_output_values()` after `build()` instead of before it. `sign()` succeeds without complaint. The input is funded by an external UTXO and the transaction has a `Recover` output. A co-signer (or anyone who obtains the stored signature) broadcasts the pre-mutation version, which the signature validly authorizes. 99,460 of 100,000 sat go to miners instead of the intended recipient.
 
@@ -125,7 +125,7 @@ Two more inconsistent states share the root cause:
 
 The result is two *valid* pre-signed transactions racing for one connector, while the intended connector is never spent. The protocol's branch exclusivity silently breaks.
 
-**Reachability.** A counterparty cannot reach this, because indices come from protocol code. The client keeps them consistent by hand: `claim.rs:268-290` passes the same `self.vout + 1` to `add_transaction_input` and to the `OutputSpec`. A latent duplicate-input instance exists in the client (see below). One plausible author slip is enough to trigger it: a placeholder vout followed by `Index` wiring, which `add_timelock_input` (`builder.rs:106-129`) invites.
+**Reachability.** A counterparty cannot reach this, because indices come from protocol code. The client keeps them consistent by hand: `claim.rs:292-314` passes the same `self.vout + 1` to `add_transaction_input` and to the `OutputSpec`. A latent duplicate-input instance exists in the client (see below). One plausible author slip is enough to trigger it: a placeholder vout followed by `Index` wiring, which `add_timelock_input` (`builder.rs:106-129`) invites.
 
 **Attack scenario.** A protocol author declares `child`'s input with a placeholder vout 0 and then wires it to connector `parent:1` with `InputSpec::Index`. Another transaction, `other`, legitimately spends `parent:0`. Both are pre-signed, and both signatures are valid for `parent:0`. A counterparty who prefers `child`'s branch broadcasts it first and consumes `parent:0`, so `other`'s branch can never confirm. `parent:1` is never spent.
 
@@ -147,7 +147,7 @@ build_and_sign -> Ok(()); child inputs: [OutPoint { txid: 78936a8b…e2f6, vout:
 test …::poc_sec_02_duplicate_outpoint_in_one_tx ... FAILED
 ```
 
-**Impact on bitvmx-client.** Latent instance in `claim.rs:263-293` (`add_claimer_win_connection`): each iteration of `for i in 0..self.stop_count` adds an input spending `(self.from, self.vout + 1)`, while the stops live at `vout + 1 + i`. With `stop_count > 1` the transaction has duplicate inputs and the builder signs it. Every current caller (`dispute/mod.rs:957`, `gc_drp.rs:436-437`, `protocol_handler.rs:896, 930`) passes a gate with one stopper; the multi-stopper gate in `cardinal/slot.rs` indexes its stops correctly (`slot.rs:707`) and never calls it.
+**Impact on bitvmx-client.** Latent instance in `claim.rs:287-317` (`add_claimer_win_connection`): each iteration of `for i in 0..self.stop_count` adds an input spending `(self.from, self.vout + 1)`, while the stops live at `vout + 1 + i`. With `stop_count > 1` the transaction has duplicate inputs and the builder signs it. Every current caller (`dispute/mod.rs:957`, `gc_drp.rs:436-437`, `protocol_handler.rs:896, 930`) passes a gate with one stopper; the multi-stopper gate in `cardinal/slot.rs` indexes its stops correctly (`slot.rs:707`) and never calls it.
 
 **Fix.**
 - In `add_connection_aux`, after resolving `output_index`, always set `to_tx.input[input_index].previous_output.vout = output_index`. If the existing value differs and is not a placeholder, return an error.
@@ -386,12 +386,12 @@ test …::poc_sec_08_two_recover_outputs_order_dependent ... FAILED
 
 **Reachability.** It needs the author to pair the *intended* leaf with a missing or too-low timelock. Every client timeout path pairs them correctly:
 - `protocol_handler.rs:840`/`877`: `timelock(2*N)` with `Some(2*N)`.
-- `claim.rs:138`: leaf 1 is `timelock(N)`, with `Some(N)`.
+- `claim.rs:179`: leaf 1 is `timelock(N)`, with `Some(N)`.
 - `union/accept_pegin.rs`: `Some(long_timelock)`.
 
 `add_linked_message_connection` and `add_timelock_connection` have no client callers.
 
-**Not every unsatisfiable pre-signed CSV leaf is a bug.** `SpendMode::All` routinely pre-signs CSV leaves the child is not meant to use. The client's stopper transactions do this in `claim.rs`: `CANCEL_CLAIM` signs `SpendMode::All` over `[check_aggregated_signature, timelock(N)]` (built at `claim.rs:138`) with `timelock: None`. A fix must not reject that pattern.
+**Not every unsatisfiable pre-signed CSV leaf is a bug.** `SpendMode::All` routinely pre-signs CSV leaves the child is not meant to use. The client's stopper transactions do this in `claim.rs`: `CANCEL_CLAIM` signs `SpendMode::All` over `[check_aggregated_signature, timelock(N)]` (built at `claim.rs:179`) with `timelock: None`. A fix must not reject that pattern.
 
 **Attack scenario.** A protocol author wires a punishment transaction to spend a `timelock(N)` leaf with `SpendMode::Script{leaf}` but forgets the connection timelock. The builder pre-signs it with nSequence `0xFFFFFFFD`, so `OP_CSV` always fails. When the punishment is needed, the honest party cannot broadcast a valid transaction, and the cheating counterparty refuses to re-sign.
 
@@ -652,7 +652,7 @@ test …::poc_sec_16_studio_yaml_path_traversal ... FAILED
 
 **Description.** The actual fee is `speedup_fee + Σ speedup-UTXO amounts`. The README calls the CPFP child "change-sweeping".
 
-**Impact.** Economic, not security. Client speedup outputs are dust-sized (`OutputType::generic_dust_limit` at `protocol_handler.rs:958`; 540 sat in `union/types.rs:97`), so this is at most one dust amount of extra fee per anchor. Any larger speedup output would be burned in full.
+**Impact.** Economic, not security. Client speedup outputs are dust-sized (`OutputType::generic_dust_limit` at `protocol_handler.rs:958`; 540 sat `SPEEDUP_VALUE` in `union/types.rs:123`), so this is at most one dust amount of extra fee per anchor. Any larger speedup output would be burned in full.
 
 **Attack scenario.** No attacker is needed. An integrator uses speedup outputs larger than dust; each CPFP child silently pays their full value to miners on top of the requested fee.
 
