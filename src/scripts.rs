@@ -27,6 +27,8 @@ const SCHNORR_SIG_SIZE: usize = 64;
 const ECDSA_SIG_SIZE: usize = 73;
 const WINTERNITZ_SIG_OVERHEAD_FACTOR: usize = 25;
 const LAMPORT_SIG_OVERHEAD_FACTOR: usize = 32;
+/// Maximum size in bytes of the preimage accepted by [`reveal_secret`].
+pub const MAX_SECRET_SIZE: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum KeyType {
@@ -839,12 +841,19 @@ pub fn ots_checksig_internal(
     Ok(stack.get_script())
 }
 
+/// Spendable with a signature of `pub_key` and the SHA256 preimage of `hashed_secret`.
+/// The preimage can be at most [`MAX_SECRET_SIZE`] bytes long: without this check the script would
+/// accept any preimage up to the 520 bytes stack element limit.
 pub fn reveal_secret(
     hashed_secret: Vec<u8>,
     pub_key: &PublicKey,
     sign_mode: SignMode,
 ) -> ProtocolScript {
     let script = script!(
+        OP_SIZE
+        { MAX_SECRET_SIZE as u32 }
+        OP_LESSTHANOREQUAL
+        OP_VERIFY
         OP_SHA256
         { hashed_secret }
         OP_EQUALVERIFY
@@ -856,7 +865,9 @@ pub fn reveal_secret(
     let mut protocol_script = ProtocolScript::new(script, pub_key, sign_mode);
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::Raw { size: 32 }); // assume at most 32 byte preimage
+    protocol_script.add_stack_item(StackItem::Raw {
+        size: MAX_SECRET_SIZE,
+    });
 
     protocol_script
 }
@@ -962,6 +973,7 @@ pub fn verify_signature(
 #[cfg(test)]
 mod tests {
     use bitcoin::{
+        hashes::{sha256, Hash},
         hex::FromHex,
         opcodes::all::{OP_CHECKSIG, OP_CSV, OP_DROP, OP_RETURN},
         PublicKey, XOnlyPublicKey,
@@ -1177,6 +1189,45 @@ mod tests {
             script_timelock_bytes_hex,
             "024b02b27520c6047f9441ed7d6d3045406e95c07cd85a6a6d4c90d35b8c6a568f07cfd511fdac"
         );
+    }
+
+    #[test]
+    fn test_reveal_secret_limits_preimage_size() {
+        let public_key = PublicKey::from_str(PUB_KEY).unwrap();
+
+        let reveals = |preimage: Vec<u8>, hashed_secret: Vec<u8>| {
+            let reveal = reveal_secret(hashed_secret, &public_key, SignMode::Single);
+            // Run everything but the signature check, which needs a transaction.
+            let key_check = script!(
+                { XOnlyPublicKey::from(public_key).serialize().to_vec() }
+                OP_CHECKSIG
+            )
+            .compile();
+            let hash_lock = reveal
+                .get_script()
+                .as_bytes()
+                .strip_suffix(key_check.as_bytes())
+                .expect("script should end with the signature check");
+
+            let mut script = script!({ preimage }).compile().into_bytes();
+            script.extend_from_slice(hash_lock);
+            script.extend_from_slice(script!(OP_PUSHNUM_1).compile().as_bytes());
+            execute_script(ScriptBuf::from_bytes(script)).success
+        };
+        let hash = |data: &[u8]| sha256::Hash::hash(data).to_byte_array().to_vec();
+
+        for size in [10, MAX_SECRET_SIZE] {
+            let secret = vec![0xab; size];
+            let hashed = hash(&secret);
+            assert!(reveals(secret, hashed), "{size} bytes should be accepted");
+        }
+        for size in [MAX_SECRET_SIZE + 1, 80, 520] {
+            let secret = vec![0xab; size];
+            let hashed = hash(&secret);
+            assert!(!reveals(secret, hashed), "{size} bytes should be rejected");
+        }
+        // The right size is not enough
+        assert!(!reveals(vec![0xab; 32], hash(&[0xcd; 32])));
     }
 
     #[test]
