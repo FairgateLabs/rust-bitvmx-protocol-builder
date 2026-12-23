@@ -8,10 +8,7 @@ use bitcoin::{
 use key_manager::key_manager::KeyManager;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, rc::Rc, vec};
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 
 use crate::{
     errors::ProtocolBuilderError,
@@ -305,8 +302,8 @@ impl Protocol {
         input_index: usize,
         key_manager: &KeyManager,
     ) -> Result<bitcoin::ecdsa::Signature, ProtocolBuilderError> {
-        let input = &self.graph.get_inputs(transaction_name)?[input_index];
-        let output_type = input.output_type().unwrap();
+        let input = self.graph.get_input(transaction_name, input_index)?;
+        let output_type = input.output_type()?;
         let transaction = self.transaction_by_name(transaction_name)?;
         let mut hasher = bitcoin::sighash::SighashCache::new(transaction);
 
@@ -330,15 +327,18 @@ impl Protocol {
             ecdsa_sighash_type,
         )?;
 
-        let signature = output_type.compute_ecdsa_signature(
-            transaction_name,
-            input_index,
-            hashed_messages.as_slice(),
-            &SpendMode::Segwit,
-            ecdsa_sighash_type,
-            key_manager,
-        )?[0]
-            .clone();
+        let signature = output_type
+            .compute_ecdsa_signature(
+                transaction_name,
+                input_index,
+                hashed_messages.as_slice(),
+                &SpendMode::Segwit,
+                ecdsa_sighash_type,
+                key_manager,
+            )?
+            .into_iter()
+            .next()
+            .ok_or(ProtocolBuilderError::MissingSignature)?;
 
         let signature_index = 0;
 
@@ -363,8 +363,8 @@ impl Protocol {
         key_manager: &KeyManager,
         id: &str,
     ) -> Result<Vec<Option<bitcoin::taproot::Signature>>, ProtocolBuilderError> {
-        let input = &self.graph.get_inputs(transaction_name)?[input_index];
-        let output_type = input.output_type().unwrap();
+        let input = self.graph.get_input(transaction_name, input_index)?;
+        let output_type = input.output_type()?;
         let transaction = self.transaction_by_name(transaction_name)?;
         let mut hasher = bitcoin::sighash::SighashCache::new(transaction);
 
@@ -408,20 +408,14 @@ impl Protocol {
             signatures.clone(),
         )?;
 
-        let taproot_signatures = signatures
+        signatures
             .into_iter()
-            .map(|signature| {
-                signature.map(|s| {
-                    if let Signature::Taproot(taproot_signature) = s {
-                        taproot_signature
-                    } else {
-                        panic!("Expected Taproot signature")
-                    }
-                })
+            .map(|signature| match signature {
+                Some(Signature::Taproot(taproot_signature)) => Ok(Some(taproot_signature)),
+                Some(Signature::Ecdsa(_)) => Err(ProtocolBuilderError::InvalidSignatureType),
+                None => Ok(None),
             })
-            .collect::<Vec<_>>();
-
-        Ok(taproot_signatures)
+            .collect()
     }
 
     pub fn update_input_signatures(
@@ -462,8 +456,17 @@ impl Protocol {
             .clone();
 
         for (input_index, input) in self.graph.get_inputs(transaction_name)?.iter().enumerate() {
-            let witness = self.get_witness_for_input(input_index, input, &args[input_index])?;
-            transaction.input[input_index].witness = witness;
+            let input_args = args.get(input_index).ok_or_else(|| {
+                ProtocolBuilderError::MissingInputArgs(transaction_name.to_string(), input_index)
+            })?;
+            let witness = self.get_witness_for_input(input_index, input, input_args)?;
+            transaction
+                .input
+                .get_mut(input_index)
+                .ok_or_else(|| {
+                    ProtocolBuilderError::MissingInput(transaction_name.to_string(), input_index)
+                })?
+                .witness = witness;
         }
 
         Ok(transaction)
@@ -593,7 +596,13 @@ impl Protocol {
             .get_input(transaction_name, input_index as usize)?;
 
         let script = match input.output_type()? {
-            OutputType::Taproot { leaves, .. } => leaves[script_index as usize].clone(),
+            OutputType::Taproot { leaves, .. } => leaves
+                .get(script_index as usize)
+                .ok_or(ProtocolBuilderError::MissingTaprootLeaf(
+                    script_index as usize,
+                    input_index as usize,
+                ))?
+                .clone(),
             // TODO complete this for all other output types and remove the "Unknown output type".to_string() value in the error
             OutputType::SegwitScript { script, .. } => script.clone(),
             _ => {
@@ -653,8 +662,7 @@ impl Protocol {
 
         Ok(self
             .graph
-            .get_transaction_by_name(transaction_name)
-            .unwrap()
+            .get_transaction_by_name(transaction_name)?
             .clone())
     }
 
@@ -673,8 +681,7 @@ impl Protocol {
 
         Ok(self
             .graph
-            .get_transaction_by_name(transaction_name)
-            .unwrap()
+            .get_transaction_by_name(transaction_name)?
             .clone())
     }
 
@@ -696,7 +703,14 @@ impl Protocol {
 
             for (to, input_index) in self.get_dependencies(&from)? {
                 let mut dependency = self.transaction_by_name(&to)?.clone();
-                dependency.input[input_index as usize].previous_output.txid = txid;
+                dependency
+                    .input
+                    .get_mut(input_index as usize)
+                    .ok_or_else(|| {
+                        ProtocolBuilderError::MissingInput(to.clone(), input_index as usize)
+                    })?
+                    .previous_output
+                    .txid = txid;
 
                 self.graph.update_transaction(&to, dependency)?;
             }
@@ -720,7 +734,7 @@ impl Protocol {
             let mut hasher = bitcoin::sighash::SighashCache::new(transaction);
             for (input_index, input) in self.graph.get_inputs(transaction_name)?.iter().enumerate()
             {
-                let output_type = input.output_type().unwrap();
+                let output_type = input.output_type()?;
 
                 let hashed_messages = match input.sighash_type() {
                     SighashType::Taproot(tap_sighash_type) => {
@@ -770,14 +784,14 @@ impl Protocol {
         for (_, transaction_name) in transactions.iter().zip(transaction_names.iter()) {
             for (input_index, input) in self.graph.get_inputs(transaction_name)?.iter().enumerate()
             {
-                let output_type = input.output_type().unwrap();
+                let output_type = input.output_type()?;
 
                 let signatures = match input.sighash_type() {
                     SighashType::Taproot(tap_sighash_type) => output_type
                         .compute_taproot_signature(
                             transaction_name,
                             input_index,
-                            &input.hashed_messages(),
+                            &input.hashed_messages()?,
                             input.spend_mode(),
                             tap_sighash_type,
                             key_manager,
@@ -786,7 +800,7 @@ impl Protocol {
                     SighashType::Ecdsa(ecdsa_sighash_type) => output_type.compute_ecdsa_signature(
                         transaction_name,
                         input_index,
-                        &input.hashed_messages(),
+                        &input.hashed_messages()?,
                         input.spend_mode(),
                         ecdsa_sighash_type,
                         key_manager,
@@ -856,9 +870,14 @@ impl Protocol {
         input_index: u32,
         message_index: u32,
     ) -> Result<Option<Message>, ProtocolBuilderError> {
-        Ok(self
-            .graph
-            .get_hashed_message(transaction_name, input_index, message_index)?)
+        self.graph
+            .get_input(transaction_name, input_index as usize)?
+            .hashed_messages()?
+            .get(message_index as usize)
+            .copied()
+            .ok_or_else(|| {
+                ProtocolBuilderError::MissingMessage(transaction_name.to_string(), input_index)
+            })
     }
 
     fn taproot_key_witness(&self, args: &InputArgs) -> Result<Witness, ProtocolBuilderError> {
@@ -878,7 +897,10 @@ impl Protocol {
         args: &InputArgs,
     ) -> Result<Witness, ProtocolBuilderError> {
         let secp = secp256k1::Secp256k1::new();
-        let spend_info = &input.output_type()?.get_taproot_spend_info()?.unwrap();
+        let spend_info = input
+            .output_type()?
+            .get_taproot_spend_info()?
+            .ok_or(ProtocolBuilderError::InvalidOutputTypeForSighashType)?;
 
         let leaf = match input.output_type()? {
             OutputType::Taproot { leaves, .. } => {

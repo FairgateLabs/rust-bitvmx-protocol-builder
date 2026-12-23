@@ -34,6 +34,9 @@ macro_rules! max {
     )
 }
 
+/// Identifies an output by its transaction name and output index.
+type OutputKey = (String, usize);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Node {
     pub(crate) name: String,
@@ -257,17 +260,6 @@ impl TransactionGraph {
         Ok(())
     }
 
-    pub fn get_hashed_message(
-        &mut self,
-        transaction_name: &str,
-        input_index: u32,
-        message_index: u32,
-    ) -> Result<Option<Message>, GraphError> {
-        let node = self.get_node_mut(transaction_name)?;
-
-        Ok(node.inputs[input_index as usize].hashed_messages()[message_index as usize])
-    }
-
     pub fn get_transaction_by_name(&self, name: &str) -> Result<&Transaction, GraphError> {
         Ok(&self.get_node(name)?.transaction)
     }
@@ -307,18 +299,14 @@ impl TransactionGraph {
     pub fn get_dependencies(&self, name: &str) -> Result<Vec<(String, u32)>, GraphError> {
         let node_index = self.get_node_index(name)?;
 
-        let dependencies = self
-            .graph
+        self.graph
             .edges(node_index)
             .map(|edge| {
-                let node_index = edge.target();
-                let node = self.graph.node_weight(node_index).unwrap();
+                let node = self.get_node_by_index(edge.target())?;
                 let connection = edge.weight();
-                (node.name.clone(), connection.input_index)
+                Ok((node.name.clone(), connection.input_index))
             })
-            .collect();
-
-        Ok(dependencies)
+            .collect()
     }
 
     pub fn get_prevouts(&self, name: &str) -> Result<Vec<TxOut>, GraphError> {
@@ -491,43 +479,39 @@ impl TransactionGraph {
 
     pub fn sort(&self) -> Result<Vec<String>, GraphError> {
         let sorted = toposort(&self.graph, None).map_err(|_| GraphError::GraphCycleDetected)?;
-        let result = sorted
-            .iter()
-            .filter(|node_index| {
-                let node = self.graph.node_weight(**node_index).unwrap();
-                !node.external // Filter out external nodes
-            })
-            .map(|node_index| {
-                let node = self.graph.node_weight(*node_index).unwrap();
-                node.name.clone()
-            })
-            .collect();
+        let mut result = Vec::new();
+        for node_index in sorted {
+            let node = self.get_node_by_index(node_index)?;
+            // Filter out external nodes
+            if !node.external {
+                result.push(node.name.clone());
+            }
+        }
 
         Ok(result)
     }
 
     pub fn sorted_transactions(&self) -> Result<(Vec<Transaction>, Vec<String>), GraphError> {
         let sorted = toposort(&self.graph, None).map_err(|_| GraphError::GraphCycleDetected)?;
-        let result = sorted
-            .iter()
-            .filter(|node_index| {
-                let node = self.graph.node_weight(**node_index).unwrap();
-                !node.external // Filter out external nodes
-            })
-            .map(|node_index| {
-                let node = self.graph.node_weight(*node_index).unwrap();
-                (node.transaction.clone(), node.name.clone())
-            })
-            .collect();
+        let mut transactions = Vec::new();
+        let mut names = Vec::new();
+        for node_index in sorted {
+            let node = self.get_node_by_index(node_index)?;
+            // Filter out external nodes
+            if !node.external {
+                transactions.push(node.transaction.clone());
+                names.push(node.name.clone());
+            }
+        }
 
-        Ok(result)
+        Ok((transactions, names))
     }
 
     /// Computes and sets the minimum required value for each output of each node
     pub fn compute_minimum_output_values(&mut self) -> Result<(), GraphError> {
         let order = toposort(&self.graph, None).map_err(|_| GraphError::GraphCycleDetected)?;
-        let mut amounts = HashMap::<String, Amount>::new();
-        let mut recover_outputs = HashMap::<String, NodeIndex>::new();
+        let mut amounts = HashMap::<OutputKey, Amount>::new();
+        let mut recover_outputs = HashMap::<OutputKey, NodeIndex>::new();
 
         // Compute output values for all outputs in the graph
         for index in order.iter().rev() {
@@ -538,21 +522,15 @@ impl TransactionGraph {
         }
 
         // Update transactions with computed values
-        for (key, amount) in amounts {
-            let parts: Vec<&str> = key.split(':').collect();
-            let transaction_name = parts[0];
-            let output_index: usize = parts[1].parse().unwrap();
-
+        for ((transaction_name, output_index), amount) in amounts {
             // Update OutputType value
-            self.update_output_value(transaction_name, output_index, amount)?;
+            self.update_output_value(&transaction_name, output_index, amount)?;
         }
 
         // Set recover outputs to the sum of their parents values
-        for (key, node_index) in recover_outputs {
-            let parts: Vec<&str> = key.split(':').collect();
-            let recovering_transaction_name = parts[0];
-            let recovering_output_index: usize = parts[1].parse().unwrap();
-            let recovering_transaction = &self.get_node(recovering_transaction_name)?.transaction;
+        for ((recovering_transaction_name, recovering_output_index), node_index) in recover_outputs
+        {
+            let recovering_transaction = &self.get_node(&recovering_transaction_name)?.transaction;
 
             // Collect parents outputs amount before mutably borrowing self
             let parent_connections = self.find_incoming_edges(node_index);
@@ -561,11 +539,10 @@ impl TransactionGraph {
                 |acc, &connection| -> Result<u64, GraphError> {
                     let parent = self.get_from_node(connection)?;
                     let output_index = self.get_connection(connection)?.output_index as usize;
-                    Ok(acc
-                        + parent.outputs[output_index]
-                            .get_value()
-                            .ok_or(GraphError::AmountTypeValueExpected)?
-                            .to_sat())
+                    let value = parent.outputs[output_index]
+                        .get_value()
+                        .ok_or(GraphError::AmountTypeValueExpected)?;
+                    checked_add(acc, value.to_sat())
                 },
             )?;
 
@@ -575,23 +552,20 @@ impl TransactionGraph {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != recovering_output_index)
-                .map(|(_, txout)| txout.value.to_sat())
-                .sum::<u64>();
+                .try_fold(0u64, |acc, (_, txout)| {
+                    checked_add(acc, txout.value.to_sat())
+                })?;
 
             let node = self.get_node_by_index(node_index)?;
             let minimum_relay_fee = estimate_min_relay_fee(
                 recovering_transaction,
-                recovering_transaction_name,
+                &recovering_transaction_name,
                 &node.inputs,
                 1,
                 5,
             )?;
 
-            let total_subtracted = total_transaction_amount
-                .checked_add(minimum_relay_fee)
-                .ok_or({
-                    GraphError::OverflowError(total_transaction_amount, minimum_relay_fee)
-                })?;
+            let total_subtracted = checked_add(total_transaction_amount, minimum_relay_fee)?;
             let recover_amount = total_parents_amount.checked_sub(total_subtracted).ok_or(
                 GraphError::InsufficientFunds(total_parents_amount, total_subtracted),
             )?;
@@ -599,7 +573,7 @@ impl TransactionGraph {
 
             // Update OutputType value
             self.update_output_value(
-                recovering_transaction_name,
+                &recovering_transaction_name,
                 recovering_output_index,
                 recover_amount,
             )?;
@@ -646,17 +620,17 @@ impl TransactionGraph {
     fn compute_tx_amount(
         &self,
         node_index: &NodeIndex,
-        amounts: &mut HashMap<String, Amount>,
-        recover_outputs: &mut HashMap<String, NodeIndex>,
+        amounts: &mut HashMap<OutputKey, Amount>,
+        recover_outputs: &mut HashMap<OutputKey, NodeIndex>,
     ) -> Result<u64, GraphError> {
-        let mut transaction_amount = 0;
+        let mut transaction_amount = 0u64;
         let node = self.get_node_by_index(*node_index)?;
         let transaction_name = &node.name;
         let outputs = &node.outputs;
 
         // Compute the total outputs amount.
         for (index, output_type) in outputs.iter().enumerate() {
-            let key = format!("{}:{}", transaction_name, index);
+            let key = (transaction_name.clone(), index);
 
             // Save recover outputs to set the full parents value at the end
             if output_type.recover_value() {
@@ -674,19 +648,19 @@ impl TransactionGraph {
                 }
             };
 
-            transaction_amount += amount.to_sat();
+            transaction_amount = checked_add(transaction_amount, amount.to_sat())?;
         }
 
         let min_relay_fee =
             estimate_min_relay_fee(&node.transaction, &node.name, &node.inputs, 1, 10)?;
-        Ok(transaction_amount + min_relay_fee)
+        checked_add(transaction_amount, min_relay_fee)
     }
 
     fn compute_parent_amount(
         &self,
         child_index: &NodeIndex,
         child_amount: u64,
-        amounts: &mut HashMap<String, Amount>,
+        amounts: &mut HashMap<OutputKey, Amount>,
     ) -> Result<(), GraphError> {
         let parent_connections = self.find_incoming_edges(*child_index);
 
@@ -701,7 +675,7 @@ impl TransactionGraph {
             let parent = self.get_from_node(connection)?;
             let output_index = self.get_connection(connection)?.output_index as usize;
             let output = parent.outputs[output_index].clone();
-            let parent_key = format!("{}:{}", parent.name, output_index);
+            let parent_key = (parent.name.clone(), output_index);
 
             if output.auto_value() {
                 auto_parents.push((parent_key, output));
@@ -750,33 +724,25 @@ impl TransactionGraph {
         let mut result = "digraph {\ngraph [rankdir=LR]\nnode [shape=record]\n".to_owned();
 
         for node_index in self.graph.node_indices() {
-            let from = self.graph.node_weight(node_index).unwrap();
+            let from = self.get_node_by_index(node_index)?;
 
             //Converts the tx in a box to show the inputs and outputs and values
             let inputs = from.transaction.input.len();
             let outputs = from.transaction.output.len();
 
-            let sum_in: u64 = from
-                .inputs
-                .iter()
-                .map(|i| {
-                    Ok::<u64, GraphError>(
-                        i.output_type()?
-                            .get_value()
-                            .ok_or(GraphError::AmountTypeValueExpected)?
-                            .to_sat(),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .sum();
+            let sum_in = from.inputs.iter().try_fold(0u64, |acc, i| {
+                let value = i
+                    .output_type()?
+                    .get_value()
+                    .ok_or(GraphError::AmountTypeValueExpected)?;
+                checked_add(acc, value.to_sat())
+            })?;
 
             let sum_out = from
                 .transaction
                 .output
                 .iter()
-                .map(|o| o.value.to_sat())
-                .sum::<u64>();
+                .try_fold(0u64, |acc, o| checked_add(acc, o.value.to_sat()))?;
 
             let fee = sum_in.saturating_sub(sum_out);
 
@@ -815,7 +781,7 @@ impl TransactionGraph {
 
             for edge in self.graph.edges(node_index) {
                 let connection = edge.weight();
-                let to = self.graph.node_weight(edge.target()).unwrap();
+                let to = self.get_node_by_index(edge.target())?;
                 //Normal view
                 //result.push_str(&format!( "{} -> {} [label={}]\n", from.name, to.name, connection.name,));
                 //Detailed from:vout-to:in (graph view gets messy)
@@ -854,7 +820,7 @@ impl TransactionGraph {
         let mut connections = Vec::new();
 
         for node_index in self.graph.node_indices() {
-            let from = self.graph.node_weight(node_index).unwrap();
+            let from = self.get_node_by_index(node_index)?;
             let txid = from.get_txid().to_string();
 
             let outputs: Vec<StudioOutput> =
@@ -886,7 +852,7 @@ impl TransactionGraph {
 
             for edge in self.graph.edges(node_index) {
                 let connection = edge.weight();
-                let to = self.graph.node_weight(edge.target()).unwrap();
+                let to = self.get_node_by_index(edge.target())?;
                 connections.push(StudioConnection {
                     name: connection.name.clone(),
                     from: StudioEndpointFrom {
@@ -908,13 +874,12 @@ impl TransactionGraph {
         let yaml = to_yaml(&doc)?;
 
         if let Some(path) = output_path {
-            let directory = path
-                .parent()
-                .expect("studio YAML output path always has a parent directory");
-            std::fs::create_dir_all(directory).map_err(|source| GraphError::StudioYamlIo {
-                path: directory.to_path_buf(),
-                source,
-            })?;
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory).map_err(|source| GraphError::StudioYamlIo {
+                    path: directory.to_path_buf(),
+                    source,
+                })?;
+            }
             std::fs::write(&path, &yaml)
                 .map_err(|source| GraphError::StudioYamlIo { path, source })?;
         }
@@ -1022,6 +987,11 @@ impl TransactionGraph {
     pub(crate) fn _get_node_indexes(&self) -> HashMap<String, petgraph::graph::NodeIndex> {
         self.node_indexes.clone()
     }
+}
+
+pub(crate) fn checked_add(a: u64, b: u64) -> Result<u64, GraphError> {
+    a.checked_add(b)
+        .ok_or(GraphError::OverflowError(a.into(), b.into()))
 }
 
 fn last_chars(s: &str, n: usize) -> String {

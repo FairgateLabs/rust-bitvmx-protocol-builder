@@ -66,8 +66,8 @@ pub enum GraphError {
     #[error("Wrong ammount. Expected {0}, got {1}")]
     WrongAmount(u64, u64),
 
-    #[error("Overflow error when calculating amounts: {0} + {1} exceeds u64 limits")]
-    OverflowError(u64, u64),
+    #[error("Overflow error when calculating amounts: {0} + {1} exceeds the maximum amount")]
+    OverflowError(u128, u128),
 
     #[error("Transaction with txid {0} not found in graph")]
     TransactionNotFound(String),
@@ -93,6 +93,9 @@ pub enum GraphError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("Invalid hashed message stored for input: {0}")]
+    InvalidHashedMessage(#[from] bitcoin::secp256k1::Error),
 }
 
 #[derive(Error, Debug)]
@@ -120,6 +123,9 @@ pub enum ScriptError {
 
     #[error("SHA256 is not supported for Winternitz signatures")]
     UnsupportedWinternitzTypeError,
+
+    #[error("Malformed one-time signature public key: {0}")]
+    MalformedOneTimeKey(String),
 }
 
 #[derive(Error, Debug)]
@@ -261,6 +267,12 @@ pub enum ProtocolBuilderError {
         dust_limit: Amount,
         output_type: Box<OutputType>,
     },
+
+    #[error("Missing spending args for input {1} in transaction {0}")]
+    MissingInputArgs(String, usize),
+
+    #[error("Speedup data is missing {0}")]
+    MissingSpeedupData(String),
 
     #[error("Uncompressed public key error: {0}")]
     UncompressedPublicKeyError(#[from] UncompressedPublicKeyError),

@@ -181,50 +181,50 @@ mod tests {
         assert_eq!(response_inputs.len(), 2);
 
         // Check hashed messages for all transactions
-        assert_eq!(start_inputs[0].hashed_messages().len(), 1);
-        match start_inputs[0].hashed_messages().as_slice() {
+        assert_eq!(start_inputs[0].hashed_messages()?.len(), 1);
+        match start_inputs[0].hashed_messages()?.as_slice() {
             [Some(m)] => assert_eq!(m[..].len(), 32),
-            _ => panic!("Start hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, start_inputs[0].hashed_messages()),
+            _ => panic!("Start hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, start_inputs[0].hashed_messages()?),
         }
 
-        assert_eq!(challenge_inputs[0].hashed_messages().len(), 3);
-        match challenge_inputs[0].hashed_messages().as_slice() {
+        assert_eq!(challenge_inputs[0].hashed_messages()?.len(), 3);
+        match challenge_inputs[0].hashed_messages()?.as_slice() {
             [Some(m1), Some(m2), Some(m3)] => {
                 assert_eq!(m1[..].len(), 32);
                 assert_eq!(m2[..].len(), 32);
                 assert_eq!(m3[..].len(), 32);
             }
-            _ => panic!("Challenge hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, challenge_inputs[0].hashed_messages()),
+            _ => panic!("Challenge hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, challenge_inputs[0].hashed_messages()?),
         }
 
         // Input was created with a taproot script spend connection that doesn't generate the hash for the key path. Hence the None in the last position of the hashed messages.
-        assert_eq!(challenge_inputs[1].hashed_messages().len(), 3);
-        match challenge_inputs[1].hashed_messages().as_slice() {
+        assert_eq!(challenge_inputs[1].hashed_messages()?.len(), 3);
+        match challenge_inputs[1].hashed_messages()?.as_slice() {
             [Some(m1), Some(m2), None] => {
                 assert_eq!(m1[..].len(), 32);
                 assert_eq!(m2[..].len(), 32);
             }
-            _ => panic!("Challenge hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 1, challenge_inputs[1].hashed_messages()),
+            _ => panic!("Challenge hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 1, challenge_inputs[1].hashed_messages()?),
         }
 
-        assert_eq!(response_inputs[0].hashed_messages().len(), 3);
-        match response_inputs[0].hashed_messages().as_slice() {
+        assert_eq!(response_inputs[0].hashed_messages()?.len(), 3);
+        match response_inputs[0].hashed_messages()?.as_slice() {
             [Some(m1), Some(m2), Some(m3)] => {
                 assert_eq!(m1[..].len(), 32);
                 assert_eq!(m2[..].len(), 32);
                 assert_eq!(m3[..].len(), 32);
             }
-            _ => panic!("Response hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, response_inputs[0].hashed_messages()),
+            _ => panic!("Response hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 0, response_inputs[0].hashed_messages()?),
         }
 
         // Input was created with a taproot script spend connection that doesn't generate the hash for the key path. Hence the None in the last position of the hashed messages.
-        assert_eq!(response_inputs[1].hashed_messages().len(), 3);
-        match response_inputs[1].hashed_messages().as_slice() {
+        assert_eq!(response_inputs[1].hashed_messages()?.len(), 3);
+        match response_inputs[1].hashed_messages()?.as_slice() {
             [Some(m1), Some(m2), None] => {
                 assert_eq!(m1[..].len(), 32);
                 assert_eq!(m2[..].len(), 32);
             }
-            _ => panic!("Response hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 1, response_inputs[1].hashed_messages()),
+            _ => panic!("Response hashed messages for input {} does not contain the expected hashes. Hashed messages are: {:?}", 1, response_inputs[1].hashed_messages()?),
         }
 
         // Check signatures for all transactions

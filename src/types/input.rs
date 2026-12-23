@@ -342,17 +342,12 @@ impl InputType {
         &self.sighash_type
     }
 
-    pub fn hashed_messages(&self) -> Vec<Option<Message>> {
+    pub fn hashed_messages(&self) -> Result<Vec<Option<Message>>, GraphError> {
         self.hashed_messages
             .iter()
-            .map(|msg| {
-                msg.as_ref().and_then(|m| {
-                    if m.is_empty() {
-                        None
-                    } else {
-                        Some(Message::from_digest_slice(m).expect("Invalid message size"))
-                    }
-                })
+            .map(|msg| match msg {
+                Some(m) if !m.is_empty() => Ok(Some(Message::from_digest_slice(m)?)),
+                _ => Ok(None),
             })
             .collect()
     }

@@ -177,12 +177,13 @@ impl StackItem {
         }
     }
 
-    pub fn new_winternitz_sig(winternitz_pubkey: &WinternitzPublicKey) -> Self {
-        let extra_data = winternitz_pubkey.extra_data().unwrap();
-        let size = (extra_data.message_size() + extra_data.checksum_size())
+    pub fn new_winternitz_sig(
+        winternitz_pubkey: &WinternitzPublicKey,
+    ) -> Result<Self, ScriptError> {
+        let size = (winternitz_pubkey.message_size()? + winternitz_pubkey.checksum_size()?)
             * WINTERNITZ_SIG_OVERHEAD_FACTOR;
 
-        StackItem::WinternitzSig { size }
+        Ok(StackItem::WinternitzSig { size })
     }
 
     pub fn new_lamport_sig() -> Self {
@@ -370,7 +371,7 @@ pub fn verify_winternitz_signatures_aux<T: AsRef<str>>(
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
     for (_, key) in public_keys {
-        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key));
+        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key)?);
     }
 
     Ok(protocol_script)
@@ -388,7 +389,7 @@ pub fn verify_lamport_signatures<T: AsRef<str>>(
         {XOnlyPublicKey::from(*verifying_key).serialize().to_vec()}
         OP_CHECKSIGVERIFY
         for (_,key) in public_keys {
-            { ots_checklamport(key, keep_message) }
+            { ots_checklamport(key, keep_message)? }
         }
         if keep_message {
             for (_,key) in public_keys {
@@ -419,7 +420,7 @@ pub fn verify_lamport_signatures<T: AsRef<str>>(
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
     for (_, key) in public_keys {
-        for _ in 0..key.message_bit_length().unwrap() {
+        for _ in 0..key.message_bit_length()? {
             protocol_script.add_stack_item(StackItem::new_lamport_sig());
         }
     }
@@ -427,23 +428,39 @@ pub fn verify_lamport_signatures<T: AsRef<str>>(
     Ok(protocol_script)
 }
 
-pub fn ots_checklamport(public_key: &LamportPublicKey, keep_message: bool) -> ScriptBuf {
+pub fn ots_checklamport(
+    public_key: &LamportPublicKey,
+    keep_message: bool,
+) -> Result<ScriptBuf, ScriptError> {
     let mut stack = StackTracker::new();
 
     for i in 0..public_key.len() {
         stack.define(1, format!("signature_{}", i).as_str());
     }
 
-    lamport_checksig(&mut stack, public_key, keep_message);
+    lamport_checksig(&mut stack, public_key, keep_message)?;
 
-    stack.get_script()
+    Ok(stack.get_script())
 }
 
-fn lamport_checksig(stack: &mut StackTracker, public_key: &LamportPublicKey, keep_message: bool) {
+fn lamport_checksig(
+    stack: &mut StackTracker,
+    public_key: &LamportPublicKey,
+    keep_message: bool,
+) -> Result<(), ScriptError> {
     let (zeros, ones) = public_key.to_hashes_string();
 
+    // Every bit needs both hashes. Pairing them without this check would silently leave bits unverified.
+    if zeros.len() != ones.len() {
+        return Err(ScriptError::MalformedOneTimeKey(format!(
+            "Lamport key has {} hashes for 0s but {} for 1s",
+            zeros.len(),
+            ones.len()
+        )));
+    }
+
     const OTS_SIZE: u32 = 32;
-    for idx in (0..public_key.len()).rev() {
+    for (zero, one) in zeros.iter().zip(ones.iter()).rev() {
         stack.op_size();
         stack.number(OTS_SIZE);
         stack.op_equalverify();
@@ -451,11 +468,11 @@ fn lamport_checksig(stack: &mut StackTracker, public_key: &LamportPublicKey, kee
         stack.op_sha256();
         stack.op_dup();
 
-        stack.hexstr(&zeros[idx]);
+        stack.hexstr(zero);
         stack.op_equal();
 
         stack.op_swap();
-        stack.hexstr(&ones[idx]);
+        stack.hexstr(one);
         stack.op_equal();
 
         if keep_message {
@@ -466,6 +483,8 @@ fn lamport_checksig(stack: &mut StackTracker, public_key: &LamportPublicKey, kee
         stack.op_boolor();
         stack.op_verify();
     }
+
+    Ok(())
 }
 
 pub fn verify_winternitz_signature(
@@ -490,7 +509,7 @@ pub fn verify_winternitz_signature(
     )?;
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(public_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(public_key)?);
 
     Ok(protocol_script)
 }
@@ -523,7 +542,7 @@ pub fn verify_winternitz_signature_timelock(
     )?;
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(public_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(public_key)?);
 
     Ok(protocol_script)
 }
@@ -620,9 +639,9 @@ pub fn kickoff(
     )?;
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(input_key));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(ending_state_key));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(ending_step_number_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(input_key)?);
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(ending_state_key)?);
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(ending_step_number_key)?);
 
     Ok(protocol_script)
 }
@@ -656,7 +675,7 @@ pub fn initial_stages(
             index as u32,
         )?;
 
-        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key));
+        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key)?);
     }
 
     protocol_script.add_key(
@@ -666,7 +685,7 @@ pub fn initial_stages(
         interval_keys.len() as u32,
     )?;
 
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(selection_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(selection_key)?);
 
     Ok(protocol_script)
 }
@@ -702,7 +721,7 @@ pub fn stage_from_3_and_upward(
             index as u32,
         )?;
 
-        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key));
+        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key)?);
     }
 
     protocol_script.add_key(
@@ -718,8 +737,8 @@ pub fn stage_from_3_and_upward(
         interval_keys.len() as u32,
     )?;
 
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(key_previous_selection_bob));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(key_previous_selection_alice));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(key_previous_selection_bob)?);
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(key_previous_selection_alice)?);
 
     Ok(protocol_script)
 }
@@ -747,7 +766,7 @@ pub fn linked_message_challenge(
         0,
     )?;
 
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xc_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xc_key)?);
 
     Ok(protocol_script)
 }
@@ -791,9 +810,9 @@ pub fn linked_message_response(
         2,
     )?;
 
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xc_key));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xp_key));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(yp_key));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xc_key)?);
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(xp_key)?);
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(yp_key)?);
 
     Ok(protocol_script)
 }
@@ -1522,7 +1541,7 @@ mod tests {
             stack.hexstr(&hex::encode(hash));
         }
 
-        lamport_checksig(&mut stack, &public_key, false);
+        lamport_checksig(&mut stack, &public_key, false).unwrap();
         stack.op_true();
         assert!(stack.run().success);
     }
@@ -1548,7 +1567,7 @@ mod tests {
             stack.hexstr(&hex::encode(hash));
         }
 
-        lamport_checksig(&mut stack, &public_key, true);
+        lamport_checksig(&mut stack, &public_key, true).unwrap();
 
         // We signed the message [true, true, false] so we expect [1, 1, 0] in the alt stack
         for i in [1, 1, 0] {
@@ -1576,7 +1595,7 @@ mod tests {
 
         stack.hexstr("DEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEADDEAD");
 
-        lamport_checksig(&mut stack, &public_key, false);
+        lamport_checksig(&mut stack, &public_key, false).unwrap();
 
         stack.op_true();
         assert!(!stack.run().success);
