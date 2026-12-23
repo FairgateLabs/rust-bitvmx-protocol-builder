@@ -1,4 +1,8 @@
-use std::{path::PathBuf, rc::Rc, slice::from_ref};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    slice::from_ref,
+};
 
 use anyhow::{Ok, Result};
 
@@ -11,6 +15,7 @@ use tracing::info;
 use crate::{
     builder::{Protocol, ProtocolBuilder},
     config::Config,
+    errors::{CliError, ProtocolBuilderError},
     scripts::{ProtocolScript, SignMode},
     types::{
         connection::InputSpec,
@@ -245,14 +250,11 @@ impl Cli {
     }
 
     fn build(&self, protocol_name: &str, graph_storage_path: PathBuf) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
         let key_manager = Rc::new(self.key_manager()?);
 
-        let mut protocol = match Protocol::load(protocol_name, storage.clone())? {
-            Some(protocol) => protocol,
-            None => panic!("Failed to load protocol"),
-        };
+        let mut protocol = Protocol::load(protocol_name, storage)?
+            .ok_or_else(|| ProtocolBuilderError::MissingProtocol(protocol_name.to_string()))?;
 
         let id = "COMPLETE THIS";
         protocol.build(&key_manager, id)?;
@@ -262,14 +264,11 @@ impl Cli {
     }
 
     fn build_and_sign(&self, protocol_name: &str, graph_storage_path: PathBuf) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
         let key_manager = Rc::new(self.key_manager()?);
 
-        let mut protocol = match Protocol::load(protocol_name, storage.clone())? {
-            Some(protocol) => protocol,
-            None => panic!("Failed to load protocol"),
-        };
+        let mut protocol = Protocol::load(protocol_name, storage)?
+            .ok_or_else(|| ProtocolBuilderError::MissingProtocol(protocol_name.to_string()))?;
 
         let id = "COMPLETE THIS";
         protocol.build_and_sign(&key_manager, id)?;
@@ -288,12 +287,10 @@ impl Cli {
         value: u64,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
         let txid = Hash::all_zeros();
         let ecdsa_sighash_type = SighashType::Ecdsa(EcdsaSighashType::All);
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         let script =
             ProtocolScript::new(ScriptBuf::from(vec![0x04]), &public_key, SignMode::Single);
         let output_type = OutputType::segwit_script(value, &script)?;
@@ -326,14 +323,12 @@ impl Cli {
         value: u64,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
 
         let mut protocol = Protocol::new(protocol_name);
         let builder = ProtocolBuilder {};
 
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         builder.add_p2wpkh_output(&mut protocol, transaction_name, value, &public_key)?;
 
         protocol.save(storage)?;
@@ -350,14 +345,12 @@ impl Cli {
         value: u64,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
 
         let mut protocol = Protocol::new(protocol_name);
         let builder = ProtocolBuilder {};
 
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         builder.add_speedup_output(&mut protocol, transaction_name, value, &public_key)?;
 
         protocol.save(storage)?;
@@ -375,13 +368,11 @@ impl Cli {
         to: &str,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
 
         let mut rng = secp256k1::rand::thread_rng();
         let internal_key = unspendable_key(&mut rng)?;
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         let script =
             ProtocolScript::new(ScriptBuf::from(vec![0x00]), &public_key, SignMode::Single);
         let sighash_type = SighashType::Taproot(TapSighashType::All);
@@ -423,13 +414,11 @@ impl Cli {
         blocks: u16,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
 
         let mut rng = secp256k1::rand::thread_rng();
         let internal_key = unspendable_key(&mut rng)?;
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         let expired_from =
             ProtocolScript::new(ScriptBuf::from(vec![0x00]), &public_key, SignMode::Single);
         let renew_from =
@@ -471,11 +460,9 @@ impl Cli {
         value: u64,
         data: &str,
     ) -> Result<()> {
-        let config = StorageConfig::new(graph_storage_path.to_str().unwrap().to_string(), None);
-        let storage = Rc::new(Storage::new(&config).unwrap());
+        let storage = open_storage(&graph_storage_path)?;
 
-        let pubkey_bytes = hex::decode(data).expect("Decoding failed");
-        let public_key = PublicKey::from_slice(&pubkey_bytes).expect("Invalid public key format");
+        let public_key = parse_public_key(data)?;
         let script =
             ProtocolScript::new(ScriptBuf::from(vec![0x00]), &public_key, SignMode::Single);
         let sighash_type = SighashType::Taproot(TapSighashType::All);
@@ -517,4 +504,21 @@ impl Cli {
             &self.config.key_storage.clone(),
         )?)
     }
+}
+
+fn open_storage(path: &Path) -> Result<Rc<Storage>> {
+    let path = path.to_str().ok_or_else(|| CliError::BadArgument {
+        msg: format!("graph storage path is not valid UTF-8: {}", path.display()),
+    })?;
+    let config = StorageConfig::new(path.to_string(), None);
+    let storage = Storage::new(&config)?;
+    Ok(Rc::new(storage))
+}
+
+fn parse_public_key(data: &str) -> Result<PublicKey> {
+    let bytes = hex::decode(data).map_err(|error| CliError::InvalidHexString(error.to_string()))?;
+    let public_key = PublicKey::from_slice(&bytes).map_err(|error| CliError::BadArgument {
+        msg: format!("invalid public key: {error}"),
+    })?;
+    Ok(public_key)
 }

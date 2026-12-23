@@ -1,6 +1,6 @@
 use std::cmp;
 
-use bitcoin::consensus::Encodable;
+use bitcoin::consensus::serialize;
 use bitcoin::taproot::LeafVersion;
 use bitcoin::{Transaction, Witness};
 
@@ -49,9 +49,7 @@ fn stripped_size_bytes(tx: &Transaction) -> usize {
     for inp in &mut t.input {
         inp.witness = Witness::default();
     }
-    let mut buf = Vec::new();
-    t.consensus_encode(&mut buf).expect("encode");
-    buf.len()
+    serialize(&t).len()
 }
 
 /// Estimate witness bytes for a single input, according to its kind.
@@ -84,13 +82,21 @@ fn estimate_input_witness_bytes(
         }
 
         OutputType::Taproot { leaves, .. } => {
-            let leaves = match input.spend_mode() {
-                SpendMode::Script { leaf } => &vec![leaves[*leaf].clone()],
+            let invalid_taproot_info =
+                || GraphError::InvalidTaprootInfo(transaction_name.to_string(), index);
+
+            let leaves: Vec<&ProtocolScript> = match input.spend_mode() {
+                SpendMode::Script { leaf } => {
+                    vec![leaves.get(*leaf).ok_or_else(invalid_taproot_info)?]
+                }
                 SpendMode::Scripts {
                     leaves: leaf_indices,
-                } => &leaf_indices.iter().map(|&i| leaves[i].clone()).collect(),
-                SpendMode::KeyOnly { .. } => &Vec::<ProtocolScript>::new(),
-                _ => leaves,
+                } => leaf_indices
+                    .iter()
+                    .map(|&i| leaves.get(i).ok_or_else(invalid_taproot_info))
+                    .collect::<Result<_, _>>()?,
+                SpendMode::KeyOnly { .. } => vec![],
+                _ => leaves.iter().collect(),
             };
 
             // Items: [optional annex], signature
@@ -104,12 +110,10 @@ fn estimate_input_witness_bytes(
                 // Items: [optional annex] + [stack...] + tapscript + control block
                 let ctrl_len = output
                     .get_taproot_spend_info()
-                    .map_err(|_| {
-                        GraphError::InvalidTaprootInfo(transaction_name.to_string(), index)
-                    })?
-                    .unwrap()
+                    .map_err(|_| invalid_taproot_info())?
+                    .ok_or_else(invalid_taproot_info)?
                     .control_block(&(leaf.get_script().clone(), LeafVersion::TapScript))
-                    .unwrap()
+                    .ok_or_else(invalid_taproot_info)?
                     .size();
 
                 let count = leaf.stack_items().len() + 2; // +tapscript +control
@@ -168,7 +172,10 @@ pub fn estimate_min_relay_fee(
     let total_witness = witness_sum + if witness_sum > 0 { 2 } else { 0 };
 
     let vbytes = vbytes_from_parts(stripped, total_witness);
-    let estimation = feerate_sat_per_vb * vbytes * (100 + safety_margin_percent) / 100;
+    let estimation = feerate_sat_per_vb
+        .saturating_mul(vbytes)
+        .saturating_mul(safety_margin_percent.saturating_add(100))
+        / 100;
 
     Ok(estimation)
 }

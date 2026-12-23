@@ -1,23 +1,14 @@
-use bitcoin::{consensus::Encodable, Transaction};
-use std::io::Cursor;
+use bitcoin::{
+    consensus::{encode::serialize_hex, serialize},
+    Transaction,
+};
 
 pub fn get_transaction_total_size(tx: &Transaction) -> usize {
-    let mut buf = Vec::new();
-    tx.consensus_encode(&mut Cursor::new(&mut buf)).unwrap();
-    buf.len()
+    serialize(tx).len()
 }
 
 pub fn get_transaction_non_witness_size(tx: &Transaction) -> usize {
-    let mut buf = Vec::new();
-    let mut cursor = Cursor::new(&mut buf);
-
-    // Encode only non-witness data: Manually exclude the witness field
-    tx.version.consensus_encode(&mut cursor).unwrap();
-    tx.input.consensus_encode(&mut cursor).unwrap();
-    tx.output.consensus_encode(&mut cursor).unwrap();
-    tx.lock_time.consensus_encode(&mut cursor).unwrap();
-
-    buf.len()
+    tx.base_size()
 }
 
 // Calculate the virtual size of SegWit and Taproot transactions
@@ -30,16 +21,15 @@ pub fn get_transaction_vsize(tx: &Transaction) -> usize {
 }
 
 pub fn get_transaction_hex(tx: &Transaction) -> String {
-    let mut buf = Vec::new();
-    tx.consensus_encode(&mut Cursor::new(&mut buf)).unwrap();
-    hex::encode(buf)
+    serialize_hex(tx)
 }
 
 // Example: Parse a raw SegWit transaction (Replace with your actual transaction)
-pub fn example() {
+pub fn example() -> anyhow::Result<()> {
     let raw_tx = "020000000001abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd0000000000ffffffff0100e1f50500000000160014abcdefabcdefabcdefabcdefabcdefabcdef0002483045022100abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef012203abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef01";
-    let tx: Transaction = bitcoin::consensus::deserialize(&hex::decode(raw_tx).unwrap()).unwrap();
+    let tx: Transaction = bitcoin::consensus::deserialize(&hex::decode(raw_tx)?)?;
 
     let vsize = get_transaction_vsize(&tx);
     println!("Transaction virtual size: {} vbytes", vsize);
+    Ok(())
 }

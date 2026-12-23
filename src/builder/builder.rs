@@ -10,7 +10,7 @@ use tracing::debug;
 
 use crate::{
     errors::ProtocolBuilderError,
-    graph::graph::GraphOptions,
+    graph::graph::{checked_add, GraphOptions},
     scripts::{self, ProtocolScript},
     types::{
         connection::{InputSpec, OutputSpec},
@@ -161,19 +161,24 @@ impl ProtocolBuilder {
                     Some(utxo.txid),
                 )?;
             } else {
-                let partial_utxo = speedup_data.partial_utxo.as_ref().unwrap();
+                let partial_utxo = speedup_data
+                    .partial_utxo
+                    .as_ref()
+                    .ok_or_else(|| missing_speedup_data("utxo or partial_utxo"))?;
+                let output_type = speedup_data
+                    .output_type
+                    .clone()
+                    .ok_or_else(|| missing_speedup_data("output_type"))?;
+                let leaf = speedup_data
+                    .leaf_index
+                    .ok_or_else(|| missing_speedup_data("leaf_index"))?;
                 protocol.add_unknown_outputs(tx_name, partial_utxo.1)?;
                 protocol.add_connection(
                     &format!("speedup_{idx}"),
                     tx_name,
-                    speedup_data.output_type.as_ref().unwrap().clone().into(),
+                    output_type.into(),
                     "cpfp",
-                    InputSpec::Auto(
-                        SighashType::taproot_all(),
-                        SpendMode::Script {
-                            leaf: speedup_data.leaf_index.unwrap(),
-                        },
-                    ),
+                    InputSpec::Auto(SighashType::taproot_all(), SpendMode::Script { leaf }),
                     None,
                     Some(partial_utxo.0),
                 )?;
@@ -197,7 +202,9 @@ impl ProtocolBuilder {
             )?;
         }
 
-        let total_funding: u64 = funding_inputs.iter().map(|u| u.amount).sum();
+        let total_funding = funding_inputs
+            .iter()
+            .try_fold(0u64, |total, utxo| checked_add(total, utxo.amount))?;
         let change_amount = total_funding
             .checked_sub(speedup_fee)
             .ok_or_else(|| ProtocolBuilderError::InsufficientFunds(total_funding, speedup_fee))?;
@@ -214,12 +221,18 @@ impl ProtocolBuilder {
             if idx < speedups_data.len() {
                 let speedup_data = &speedups_data[idx];
                 if speedup_data.utxo.is_none() {
-                    let leaf_index = speedup_data.leaf_index.unwrap();
+                    let leaf_index = speedup_data
+                        .leaf_index
+                        .ok_or_else(|| missing_speedup_data("leaf_index"))?;
+                    let sigs = speedup_data
+                        .sigs
+                        .as_ref()
+                        .ok_or_else(|| missing_speedup_data("sigs"))?;
                     let signature = protocol
                         .input_taproot_script_spend_signature("cpfp", idx, leaf_index)?
-                        .unwrap();
+                        .ok_or(ProtocolBuilderError::MissingSignature)?;
                     let mut spending_args = InputArgs::new_taproot_script_args(leaf_index);
-                    for sig in speedup_data.sigs.as_ref().unwrap().iter() {
+                    for sig in sigs {
                         spending_args.push_one_time_signature(sig.clone());
                     }
                     spending_args.push_taproot_signature(signature)?;
@@ -231,7 +244,9 @@ impl ProtocolBuilder {
                     continue;
                 }
             }
-            let signature = protocol.input_ecdsa_signature("cpfp", idx)?.unwrap();
+            let signature = protocol
+                .input_ecdsa_signature("cpfp", idx)?
+                .ok_or(ProtocolBuilderError::MissingSignature)?;
             let mut spending_args = InputArgs::new_segwit_args();
             spending_args.push_ecdsa_signature(signature)?;
             args_for_all_inputs.push(spending_args);
@@ -255,10 +270,11 @@ impl ProtocolBuilder {
 
         // The speedup input to consume the speedup output of the transaction to speedup
         for speedup_data in speedups_data {
-            push_input(
-                &mut speedup_transaction,
-                speedup_data.utxo.as_ref().unwrap(),
-            );
+            let utxo = speedup_data
+                .utxo
+                .as_ref()
+                .ok_or_else(|| missing_speedup_data("utxo"))?;
+            push_input(&mut speedup_transaction, utxo);
         }
 
         // The speedup input to consume the funding output of the funding transaction
@@ -276,9 +292,13 @@ impl ProtocolBuilder {
 
         // Witness for all inputs
         for (index, speedup_data) in speedups_data.iter().enumerate() {
+            let utxo = speedup_data
+                .utxo
+                .clone()
+                .ok_or_else(|| missing_speedup_data("utxo"))?;
             push_witness(
                 &mut speedup_transaction,
-                speedup_data.utxo.as_ref().unwrap().clone(),
+                utxo,
                 index,
                 key_manager,
                 &mut sighasher,
@@ -535,6 +555,10 @@ impl ProtocolBuilder {
     }
 }
 
+fn missing_speedup_data(field: &str) -> ProtocolBuilderError {
+    ProtocolBuilderError::MissingSpeedupData(field.to_string())
+}
+
 fn push_input(transaction: &mut Transaction, utxo: &Utxo) {
     transaction.input.push(TxIn {
         previous_output: OutPoint {
@@ -591,6 +615,10 @@ fn push_witness(
         sighash_type: EcdsaSighashType::All,
     };
     let witness = Witness::p2wpkh(&input_signature, &utxo.pub_key.inner);
-    transaction.input[input_index].witness = witness;
+    transaction
+        .input
+        .get_mut(input_index)
+        .ok_or_else(|| ProtocolBuilderError::MissingInput("speedup_tx".to_string(), input_index))?
+        .witness = witness;
     Ok(())
 }

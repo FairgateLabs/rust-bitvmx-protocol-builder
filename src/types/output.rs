@@ -8,8 +8,8 @@ use bitcoin::{
     Transaction, TxOut, Txid, WScriptHash, XOnlyPublicKey,
 };
 use key_manager::{
-    key_manager::KeyManager, lamport::LamportSignature, verifier::SignatureVerifier,
-    winternitz::WinternitzSignature,
+    key_manager::KeyManager, lamport::LamportSignature, musig2::errors::Musig2SignerError,
+    verifier::SignatureVerifier, winternitz::WinternitzSignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -502,8 +502,8 @@ impl OutputType {
 
     pub fn compute_ecdsa_signature(
         &self,
-        _transaction_name: &str,
-        _input_index: usize,
+        transaction_name: &str,
+        input_index: usize,
         hashed_messages: &[Option<Message>],
         spend_mode: &SpendMode,
         ecdsa_sighash_type: &EcdsaSighashType,
@@ -515,12 +515,16 @@ impl OutputType {
 
         let signatures = match self {
             OutputType::SegwitPublicKey { public_key, .. } => self.ecdsa_key_signature(
+                transaction_name,
+                input_index,
                 hashed_messages,
                 ecdsa_sighash_type,
                 key_manager,
                 public_key,
             )?,
             OutputType::SegwitScript { script, .. } => self.ecdsa_script_signature(
+                transaction_name,
+                input_index,
                 hashed_messages,
                 ecdsa_sighash_type,
                 key_manager,
@@ -570,14 +574,14 @@ impl OutputType {
         // Initialize the vector of hashed messages with None for all paths.
         let mut hashed_messages: Vec<Option<Message>> = vec![None; leaves.len() + 1];
 
-        if key_path {
+        if let (true, Some(key_path_sign_mode)) = (key_path, key_path_sign_mode) {
             let hashed_message = self.taproot_key_only_sighash(
                 hasher,
                 transaction_name,
                 input_index,
                 prevouts,
                 tap_sighash_type,
-                &key_path_sign_mode.unwrap(),
+                &key_path_sign_mode,
                 internal_key,
                 leaves,
                 key_manager,
@@ -589,9 +593,9 @@ impl OutputType {
             hashed_messages[last_index] = hashed_message;
         };
 
-        if scripts_path {
+        if let (true, Some(selected_leaves)) = (scripts_path, selected_leaves) {
             // Script path hashes
-            for (leaf_index, leaf) in selected_leaves.as_ref().unwrap().iter() {
+            for (leaf_index, leaf) in selected_leaves.iter() {
                 let hashed_message = self.taproot_script_only_sighash(
                     hasher,
                     transaction_name,
@@ -632,12 +636,12 @@ impl OutputType {
             *tap_sighash_type,
         )?);
 
-        if leaf.aggregate_signing() && leaf.get_verifying_key().is_some() {
+        if let (true, Some(verifying_key)) = (leaf.aggregate_signing(), leaf.get_verifying_key()) {
             key_manager.generate_nonce(
                 MessageId::new_string_id(transaction_name, input_index as u32, leaf_index as u32)
                     .as_str(),
                 hashed_message.as_ref().to_vec(),
-                &leaf.get_verifying_key().unwrap(),
+                &verifying_key,
                 id,
                 None,
             )?;
@@ -675,8 +679,8 @@ impl OutputType {
                 spend_info.merkle_root(),
             )
             .to_scalar();
-            let musig2_tweak =
-                musig2::secp256k1::Scalar::from_be_bytes(tweak.to_be_bytes()).unwrap();
+            let musig2_tweak = musig2::secp256k1::Scalar::from_be_bytes(tweak.to_be_bytes())
+                .map_err(Musig2SignerError::from)?;
 
             key_manager.generate_nonce(
                 MessageId::new_string_id(transaction_name, input_index as u32, leaves.len() as u32)
@@ -744,10 +748,10 @@ impl OutputType {
         key_manager: &KeyManager,
         id: &str,
     ) -> Result<Vec<Option<Signature>>, ProtocolBuilderError> {
-        assert!(
-            hashed_messages.len() == leaves.len() + 1,
-            "Expected one message for each script and one for the key spend path"
-        );
+        // Expect one message for each script and one for the key spend path.
+        if hashed_messages.len() != leaves.len() + 1 {
+            return Err(missing_message(transaction_name, input_index));
+        }
 
         let (key_path, scripts_path, key_path_sign_mode, selected_leaves) =
             spend_mode_params(leaves, spend_mode)?;
@@ -755,14 +759,14 @@ impl OutputType {
         // Initialize the vector of signatures with None for all paths.
         let mut signatures: Vec<Option<Signature>> = vec![None; leaves.len() + 1];
 
-        if key_path {
+        if let (true, Some(key_path_sign_mode)) = (key_path, key_path_sign_mode) {
             // Key path signature
             let signature = self.taproot_key_only_signature(
                 transaction_name,
                 input_index,
                 hashed_messages,
                 tap_sighash_type,
-                &key_path_sign_mode.unwrap(),
+                &key_path_sign_mode,
                 internal_key,
                 leaves,
                 key_manager,
@@ -774,9 +778,9 @@ impl OutputType {
             signatures[last_index] = signature;
         };
 
-        if scripts_path {
+        if let (true, Some(selected_leaves)) = (scripts_path, selected_leaves) {
             // Script path signatures
-            for (leaf_index, leaf) in selected_leaves.as_ref().unwrap().iter() {
+            for (leaf_index, leaf) in selected_leaves.iter() {
                 let signature = self.taproot_script_only_signature(
                     transaction_name,
                     input_index,
@@ -811,25 +815,26 @@ impl OutputType {
             return Ok(None);
         };
 
+        let verifying_key = leaf
+            .get_verifying_key()
+            .ok_or(ProtocolBuilderError::MissingVerifyingKey(input_index))?;
+
         let schnorr_signature = if leaf.aggregate_signing() {
             let message_id =
                 MessageId::new_string_id(transaction_name, input_index as u32, leaf_index as u32);
-            key_manager.get_aggregated_signature(
-                &leaf.get_verifying_key().unwrap(),
-                id,
-                &message_id,
-            )?
+            key_manager.get_aggregated_signature(&verifying_key, id, &message_id)?
         } else {
-            let hashed_message = hashed_messages[leaf_index].unwrap();
+            let hashed_message = hashed_messages[leaf_index]
+                .ok_or_else(|| missing_message(transaction_name, input_index))?;
 
-            let schnorr_signature = key_manager
-                .sign_schnorr_message(&hashed_message, &leaf.get_verifying_key().unwrap())?;
+            let schnorr_signature =
+                key_manager.sign_schnorr_message(&hashed_message, &verifying_key)?;
 
             // Verify the signature.
             if !SignatureVerifier::new().verify_schnorr_signature(
                 &schnorr_signature,
                 &hashed_message,
-                leaf.get_verifying_key().unwrap(),
+                verifying_key,
             ) {
                 return Err(ProtocolBuilderError::ScriptSpendSignatureGenerationFailed(
                     transaction_name.to_string(),
@@ -861,8 +866,11 @@ impl OutputType {
         id: &str,
     ) -> Result<Option<Signature>, ProtocolBuilderError> {
         // Compute a signature for the key spend path.
-        let key_path_hashed_message = hashed_messages.last().unwrap().unwrap();
-        hashed_messages[leaves.len()].as_ref().unwrap();
+        let key_path_hashed_message = hashed_messages
+            .get(leaves.len())
+            .copied()
+            .flatten()
+            .ok_or_else(|| missing_message(transaction_name, input_index))?;
 
         let schnorr_signature = if *key_path_sign_mode == SignMode::Aggregate {
             let message_id =
@@ -901,18 +909,17 @@ impl OutputType {
 
     pub fn ecdsa_key_signature(
         &self,
+        transaction_name: &str,
+        input_index: usize,
         hashed_messages: &[Option<Message>],
         ecdsa_sighash_type: &EcdsaSighashType,
         key_manager: &KeyManager,
         public_key: &PublicKey,
     ) -> Result<Vec<Option<Signature>>, ProtocolBuilderError> {
-        assert!(
-            hashed_messages.len() == 1,
-            "Expected only one message to sign"
-        );
-        assert!(hashed_messages[0].is_some(), "Expected a message to sign");
-        let ecdsa_signature =
-            key_manager.sign_ecdsa_message(&hashed_messages[0].unwrap(), public_key)?;
+        let [Some(hashed_message)] = hashed_messages else {
+            return Err(missing_message(transaction_name, input_index));
+        };
+        let ecdsa_signature = key_manager.sign_ecdsa_message(hashed_message, public_key)?;
         let signature = Signature::Ecdsa(bitcoin::ecdsa::Signature {
             signature: ecdsa_signature,
             sighash_type: *ecdsa_sighash_type,
@@ -922,22 +929,26 @@ impl OutputType {
 
     pub fn ecdsa_script_signature(
         &self,
+        transaction_name: &str,
+        input_index: usize,
         hashed_messages: &[Option<Message>],
         ecdsa_sighash_type: &EcdsaSighashType,
         key_manager: &KeyManager,
         script: &ProtocolScript,
     ) -> Result<Vec<Option<Signature>>, ProtocolBuilderError> {
-        assert!(
-            hashed_messages.len() == 1,
-            "Expected only one message to sign"
-        );
+        let [hashed_message] = hashed_messages else {
+            return Err(missing_message(transaction_name, input_index));
+        };
         Ok(if script.skip_signing() {
             vec![None]
         } else {
-            let ecdsa_signature = key_manager.sign_ecdsa_message(
-                &hashed_messages[0].unwrap(),
-                &script.get_verifying_key().unwrap(),
-            )?;
+            let hashed_message =
+                hashed_message.ok_or_else(|| missing_message(transaction_name, input_index))?;
+            let verifying_key = script
+                .get_verifying_key()
+                .ok_or(ProtocolBuilderError::MissingVerifyingKey(input_index))?;
+            let ecdsa_signature =
+                key_manager.sign_ecdsa_message(&hashed_message, &verifying_key)?;
             let signature = Signature::Ecdsa(bitcoin::ecdsa::Signature {
                 signature: ecdsa_signature,
                 sighash_type: *ecdsa_sighash_type,
@@ -946,6 +957,10 @@ impl OutputType {
             vec![Some(signature)]
         })
     }
+}
+
+fn missing_message(transaction_name: &str, input_index: usize) -> ProtocolBuilderError {
+    ProtocolBuilderError::MissingMessage(transaction_name.to_string(), input_index as u32)
 }
 
 #[allow(clippy::type_complexity)]
